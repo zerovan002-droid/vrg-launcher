@@ -1,0 +1,19 @@
+name: Build VRG Launcher
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pyinstaller pillow
+      - run: python -m PyInstaller --onefile --noconsole --clean --name "VRG Launcher" --icon assets/icon.ico --add-data "assets;assets" --hidden-import PIL._tkinter_finder vrg_launcher.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VRG-Launcher
+          path: dist/VRG Launcher.exe
