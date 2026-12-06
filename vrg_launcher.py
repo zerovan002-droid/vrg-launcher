@@ -9,11 +9,13 @@ VRG Launcher — лаунчер мода для Mount & Blade II: Bannerlord.
 
 Собранный exe при первом запуске открывает окно установки (выбор папки).
 """
+import io
 import json
 import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -24,6 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from tkinter import filedialog, messagebox
 from tkinter import font as tkfont
 
@@ -35,9 +38,9 @@ except Exception:          # без Pillow кольцо рун будет неп
 
 # ============================ НАСТРОЙКИ ============================
 MOD_NAME = "VRG MOD"                                   # Название над кнопкой
-MOD_SOURCES = [                                        # источники по порядку: если первый не сработал — берётся следующий
-    ("GitHub", "https://github.com/zerovan002-droid/vrg-launcher/releases/download/mod/VRG_Modpack.zip"),
-    ("Google Диск", "https://drive.google.com/file/d/1WV-ua8_z1eDAGIncBkaFU9Nq2bSnsAUx/view?usp=sharing"),   # ZIP, доступ «Все, у кого есть ссылка»
+MOD_SOURCES = [                                        # (ключ, название, ссылка) — по порядку; в режиме «Авто» при сбое берётся следующий
+    ("github", "GitHub", "https://github.com/zerovan002-droid/vrg-launcher/releases/download/mod/VRG_Modpack.zip"),
+    ("drive", "Google Диск", "https://drive.google.com/file/d/1WV-ua8_z1eDAGIncBkaFU9Nq2bSnsAUx/view?usp=sharing"),   # ZIP, доступ «Все, у кого есть ссылка»
 ]
 MOD_FOLDER_NAME = "VRG_Modpack"                             # Папка мода в Modules (как в архиве)
 STEAM_APP_ID = "261550"                                # Bannerlord
@@ -155,8 +158,16 @@ class NoSpace(RuntimeError):
     """Не хватает места на диске — другой источник не поможет."""
 
 
-def sources():
-    return [(n, u) for n, u in MOD_SOURCES if u and "ВСТАВЬ" not in u]
+def valid_sources():
+    return [(k, n, u) for k, n, u in MOD_SOURCES if u and "ВСТАВЬ" not in u]
+
+
+def sources(choice="auto"):
+    """Список (название, ссылка). choice: 'auto' — все по порядку, иначе только выбранный источник."""
+    allsrc = valid_sources()
+    if choice != "auto":
+        allsrc = [x for x in allsrc if x[0] == choice]
+    return [(n, u) for _, n, u in allsrc]
 
 
 def normalize_url(url):
@@ -303,6 +314,357 @@ def download_with_fallback(srcs, dest, progress, status):
             if idx + 1 < len(srcs):
                 status(f"{name} недоступен — пробую {srcs[idx + 1][0]}…", srcs[idx + 1][0])
     raise RuntimeError("Не удалось скачать мод ни из одного источника:\n" + "\n".join(errors))
+
+
+# ------------------------------------------------------------------ обновление только изменённых файлов
+class NoDelta(RuntimeError):
+    """Обновление по частям невозможно — нужна полная загрузка."""
+
+
+CONFIG_DIR_MANIFEST = os.path.join(APP_DIR, "installed_files.json")
+
+
+def load_manifest(game_dir):
+    try:
+        with open(CONFIG_DIR_MANIFEST, encoding="utf-8") as f:
+            return json.load(f).get(game_dir, {})
+    except Exception:
+        return {}
+
+
+def save_manifest(game_dir, manifest):
+    try:
+        try:
+            with open(CONFIG_DIR_MANIFEST, encoding="utf-8") as f:
+                allm = json.load(f)
+        except Exception:
+            allm = {}
+        allm[game_dir] = manifest
+        with open(CONFIG_DIR_MANIFEST, "w", encoding="utf-8") as f:
+            json.dump(allm, f)
+    except Exception:
+        pass
+
+
+def map_name(name, flat):
+    """Имя файла в архиве -> путь относительно Modules (с прямыми слэшами)."""
+    return f"{MOD_FOLDER_NAME}/{name}" if flat else name
+
+
+def crc_of_file(path):
+    crc = 0
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(4 * 1024 * 1024)
+            if not b:
+                break
+            crc = zlib.crc32(b, crc)
+    return crc & 0xFFFFFFFF
+
+
+def _fetch(url, start, end, tries=5):
+    """Байты [start, end] включительно, с повторами."""
+    last = None
+    for t in range(tries):
+        try:
+            req = urllib.request.Request(url, headers={**UA, "Range": f"bytes={start}-{end}"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                if r.status != 206:
+                    raise NoDelta("Сервер не поддерживает загрузку по частям")
+                data = r.read()
+            if len(data) != end - start + 1:
+                raise OSError("получено меньше, чем запрошено")
+            return data
+        except NoDelta:
+            raise
+        except Exception as e:
+            last = e
+            time.sleep(min(2 * (t + 1), 8))
+    raise RuntimeError(f"Не удалось получить данные с сервера: {last}")
+
+
+class RemoteFile:
+    """Файл на сервере как объект для zipfile: читает только нужные куски (оглавление архива)."""
+
+    def __init__(self, url, size):
+        self.url, self.size, self.pos = url, size, 0
+        n = min(size, 256 * 1024)
+        self.tail_start = size - n
+        self.tail = _fetch(url, self.tail_start, size - 1)
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, off, whence=0):
+        self.pos = off if whence == 0 else self.pos + off if whence == 1 else self.size + off
+        return self.pos
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            n = self.size - self.pos
+        n = min(n, self.size - self.pos)
+        if n <= 0:
+            return b""
+        s = self.pos
+        if s >= self.tail_start:
+            data = self.tail[s - self.tail_start:s - self.tail_start + n]
+        else:
+            data = _fetch(self.url, s, s + n - 1)
+        self.pos += len(data)
+        return data
+
+    def close(self):
+        pass
+
+
+class _Reader:
+    def __init__(self, r):
+        self.r = r
+
+    def read(self, n):
+        buf = bytearray()
+        while len(buf) < n:
+            c = self.r.read(n - len(buf))
+            if not c:
+                raise OSError("соединение закрыто раньше времени")
+            buf += c
+        return bytes(buf)
+
+    def skip(self, n):
+        while n > 0:
+            c = self.r.read(min(n, 262144))
+            if not c:
+                raise OSError("соединение закрыто раньше времени")
+            n -= len(c)
+
+
+def _extract_entry(rd, info, out_path):
+    """Читает одну запись zip из потока, распаковывает в out_path, проверяет CRC. Возвращает число прочитанных байт."""
+    hdr = rd.read(30)
+    if hdr[:4] != b"PK\x03\x04":
+        raise RuntimeError("Повреждённая запись в архиве")
+    nlen, elen = struct.unpack("<HH", hdr[26:30])
+    rd.skip(nlen + elen)
+    consumed = 30 + nlen + elen
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    crc = size = 0
+    remaining = info.compress_size
+    dec = zlib.decompressobj(-15) if info.compress_type == 8 else None
+    with open(out_path, "wb") as out:
+        while remaining > 0:
+            chunk = rd.read(min(256 * 1024, remaining))
+            remaining -= len(chunk)
+            consumed += len(chunk)
+            data = dec.decompress(chunk) if dec else chunk
+            if data:
+                out.write(data)
+                crc = zlib.crc32(data, crc)
+                size += len(data)
+        if dec:
+            data = dec.flush()
+            if data:
+                out.write(data)
+                crc = zlib.crc32(data, crc)
+                size += len(data)
+    if (crc & 0xFFFFFFFF) != info.CRC or size != info.file_size:
+        raise RuntimeError(f"Файл повреждён при загрузке: {info.filename}")
+    return consumed
+
+
+def _run_blocks(url, blocks, ends, stage_dir, flat, progress, n_conn):
+    total = sum(ends[b[-1].filename] - b[0].header_offset for b in blocks)
+    lock, stop = threading.Lock(), threading.Event()
+    state = {"done": 0, "err": None}
+    todo = list(blocks)
+
+    def add(n):
+        with lock:
+            state["done"] += n
+            d = min(state["done"], total)
+        progress(d, total)
+
+    def process(block):
+        idx, tries = 0, 0
+        while idx < len(block) and not stop.is_set():
+            first = block[idx]
+            try:
+                req = urllib.request.Request(url, headers={**UA, "Range": f"bytes={first.header_offset}-{ends[block[-1].filename] - 1}"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    if r.status != 206:
+                        raise NoDelta("Сервер не поддерживает загрузку по частям")
+                    rd = _Reader(r)
+                    pos = first.header_offset
+                    while idx < len(block) and not stop.is_set():
+                        info = block[idx]
+                        if info.header_offset > pos:
+                            rd.skip(info.header_offset - pos)
+                            add(info.header_offset - pos)
+                        rel = map_name(info.filename, flat)
+                        used = _extract_entry(rd, info, os.path.join(stage_dir, *rel.split("/")))
+                        add(used)
+                        pos = info.header_offset + used
+                        idx += 1
+                        tries = 0
+            except NoDelta:
+                raise
+            except Exception:
+                if stop.is_set():
+                    return
+                tries += 1
+                if tries > 5:
+                    raise
+                time.sleep(min(2 * tries, 8))
+
+    def worker():
+        try:
+            while not stop.is_set():
+                with lock:
+                    if not todo:
+                        return
+                    block = todo.pop(0)
+                process(block)
+        except Exception as e:
+            with lock:
+                state["err"] = state["err"] or e
+            stop.set()
+
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(max(1, min(n_conn, len(blocks))))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if state["err"] is not None:
+        if isinstance(state["err"], (NoDelta, NoSpace)):
+            raise state["err"]
+        raise RuntimeError(f"Скачивание оборвалось: {state['err']}")
+
+
+def _delta_from_source(url, modules_dir, stage_dir, manifest_old, progress, status, name):
+    total, ranged = _probe(url)
+    if not ranged or not total:
+        raise NoDelta("Сервер не поддерживает загрузку по частям")
+    rf = RemoteFile(url, total)
+    try:
+        zf = zipfile.ZipFile(rf)
+    except Exception as e:
+        raise NoDelta(f"Не удалось прочитать оглавление архива: {e}")
+    infos = [i for i in zf.infolist() if not i.filename.endswith("/") and not i.filename.startswith(("__MACOSX", "."))]
+    if not infos:
+        raise NoDelta("Пустой архив")
+    flat = any(i.filename == "SubModule.xml" for i in infos)
+    ordered = sorted(zf.infolist(), key=lambda i: i.header_offset)
+    ends = {}
+    for k, i in enumerate(ordered):
+        ends[i.filename] = ordered[k + 1].header_offset if k + 1 < len(ordered) else zf.start_dir
+    root = os.path.abspath(modules_dir)
+
+    status(f"Сравнение файлов ({name})…", name)
+    need, new_manifest = [], {}
+    for i in infos:
+        if (i.flag_bits & 1) or i.compress_type not in (0, 8):
+            raise NoDelta("В архиве есть зашифрованные или нестандартно сжатые файлы")
+        rel = map_name(i.filename, flat)
+        local = os.path.abspath(os.path.join(modules_dir, *rel.split("/")))
+        if not local.startswith(root + os.sep):
+            raise RuntimeError("Небезопасный путь в архиве: " + i.filename)
+        ok = False
+        try:
+            st = os.stat(local)
+            if st.st_size == i.file_size:
+                rec = manifest_old.get(rel)
+                lcrc = rec[0] if rec and rec[1] == st.st_size and rec[2] == st.st_mtime_ns else crc_of_file(local)
+                ok = lcrc == i.CRC
+        except OSError:
+            ok = False
+        if not ok:
+            need.append(i)
+        new_manifest[rel] = None            # заполним после установки
+    need_bytes = sum(ends[i.filename] - i.header_offset for i in need)
+    if need_bytes > 0.7 * total:
+        raise NoDelta("Изменилось слишком много — быстрее скачать архив целиком")
+    free = shutil.disk_usage(modules_dir).free
+    if free < sum(i.file_size for i in need) * 1.1 + 50 * 1024 * 1024:
+        raise NoSpace("Недостаточно места на диске для обновления.")
+
+    if need:
+        need.sort(key=lambda i: i.header_offset)
+        blocks, cur = [], []
+        for i in need:
+            if cur and i.header_offset - ends[cur[-1].filename] <= 512 * 1024 and ends[i.filename] - cur[0].header_offset <= 64 * 1024 * 1024:
+                cur.append(i)
+            else:
+                if cur:
+                    blocks.append(cur)
+                cur = [i]
+        blocks.append(cur)
+        status(f"Обновление: {len(need)} файл(ов), {need_bytes / 1048576:.1f} МБ ({name})…", name)
+        _run_blocks(url, blocks, ends, stage_dir, flat, progress, DOWNLOAD_CONNECTIONS)
+
+    # применяем: переносим готовые файлы на место
+    for i in need:
+        rel = map_name(i.filename, flat)
+        dst = os.path.join(modules_dir, *rel.split("/"))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        try:
+            os.replace(os.path.join(stage_dir, *rel.split("/")), dst)
+        except PermissionError:
+            raise RuntimeError(f"Не удалось заменить файл {rel}.\nЗакрой игру и её лаунчер и повтори.")
+    # удаляем то, что лаунчер ставил раньше, а в новой версии убрали
+    removed = 0
+    for rel in manifest_old:
+        if rel not in new_manifest:
+            try:
+                os.remove(os.path.join(modules_dir, *rel.split("/")))
+                removed += 1
+                d = os.path.dirname(os.path.join(modules_dir, *rel.split("/")))
+                while os.path.abspath(d) != root:
+                    os.rmdir(d)
+                    d = os.path.dirname(d)
+            except OSError:
+                pass
+    for i in infos:
+        rel = map_name(i.filename, flat)
+        try:
+            st = os.stat(os.path.join(modules_dir, *rel.split("/")))
+            new_manifest[rel] = [i.CRC, st.st_size, st.st_mtime_ns]
+        except OSError:
+            new_manifest.pop(rel, None)
+    names = sorted({rel.split("/")[0] for rel in new_manifest})
+    return {"changed": len(need), "bytes": need_bytes, "removed": removed, "names": names, "manifest": new_manifest}
+
+
+def delta_update(srcs, modules_dir, stage_dir, manifest_old, progress, status):
+    """Пробует обновить мод по частям с каждого источника по очереди. Возвращает (результат, номер источника)."""
+    last = None
+    for idx, (name, url) in enumerate(srcs):
+        try:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            os.makedirs(stage_dir)
+            return _delta_from_source(normalize_url(url), modules_dir, stage_dir, manifest_old, progress, status, name), idx
+        except NoSpace:
+            raise
+        except Exception as e:
+            last = e
+    raise NoDelta(str(last) if last else "нет источников")
+
+
+def record_manifest_from_zip(zip_path, modules_dir):
+    """После полной установки запоминает контрольные суммы файлов — для быстрого сравнения при обновлениях."""
+    manifest = {}
+    with zipfile.ZipFile(zip_path) as z:
+        infos = [i for i in z.infolist() if not i.filename.endswith("/") and not i.filename.startswith(("__MACOSX", "."))]
+        flat = any(i.filename == "SubModule.xml" for i in infos)
+        for i in infos:
+            rel = map_name(i.filename, flat)
+            try:
+                st = os.stat(os.path.join(modules_dir, *rel.split("/")))
+                manifest[rel] = [i.CRC, st.st_size, st.st_mtime_ns]
+            except OSError:
+                pass
+    return manifest
 
 
 def safe_extract(zip_path, target, progress=None):
@@ -634,6 +996,9 @@ class Launcher(tk.Tk):
             self.game_dir = None
         self.busy = self.checking = False
         self._hist = []
+        self.source_choice = self.cfg.get("source", "auto")
+        if self.source_choice != "auto" and not sources(self.source_choice):
+            self.source_choice = "auto"
         self.remote_sig = None
         self.state = "missing"
 
@@ -659,7 +1024,11 @@ class Launcher(tk.Tk):
         self.folder_btn = RectButton(cv, 133, 470, self._folder_sets, "f", "Папка игры", (fam, 12, "bold"),
                                      self.on_folder, text_dx=12)
         self.path_id = cv.create_text(45, 500, anchor="nw", width=335, text="", fill="#8d9fb2", font=(fam, 10))
-        self.buttons = [self.main_btn, self.folder_btn]
+        self._small_sets = {"s": {st: tk.PhotoImage(file=res(f"sbtn_{st}.png"))
+                                  for st in ("normal", "hover", "pressed", "disabled")}}
+        self.source_btn = RectButton(cv, 133, 420, self._small_sets, "s", self.source_label(), (fam, 11, "bold"),
+                                     self.on_source)
+        self.buttons = [self.main_btn, self.folder_btn, self.source_btn]
         wire_buttons(cv, self.buttons)
 
         self.refresh_state()
@@ -693,6 +1062,23 @@ class Launcher(tk.Tk):
         self.ring_tk.paste(frame)
         spent = int((time.monotonic() - t0) * 1000)
         self.after(max(10, 50 - spent), self.spin)
+
+    # ---------- выбор источника ----------
+    SOURCE_TITLES = {"auto": "Авто", "github": "GitHub", "drive": "Диск"}
+
+    def source_label(self):
+        return "Источник: " + self.SOURCE_TITLES.get(self.source_choice, "Авто")
+
+    def on_source(self):
+        if self.busy:
+            return
+        order = ["auto"] + [k for k, _, _ in valid_sources()]
+        self.source_choice = order[(order.index(self.source_choice) + 1) % len(order)] if self.source_choice in order else "auto"
+        self.cfg["source"] = self.source_choice
+        save_config(self.cfg)
+        self.source_btn.set_text(self.source_label())
+        self.remote_sig = None
+        self.start_check()
 
     # ---------- состояние мода ----------
     def modules_dir(self):
@@ -738,6 +1124,7 @@ class Launcher(tk.Tk):
         self.main_btn.set_progress(None)
         self.main_btn.set_enabled(self.state != "checking")
         self.folder_btn.set_enabled(True)
+        self.source_btn.set_enabled(True)
 
         vt = f"Версия {ver}" if ver not in (None, "?") else "Мод установлен"
         if not self.game_dir:
@@ -765,7 +1152,7 @@ class Launcher(tk.Tk):
 
         def work():
             try:
-                sig = remote_signature(normalize_url(sources()[0][1]))
+                sig = remote_signature(normalize_url(sources(self.source_choice)[0][1]))
             except Exception:
                 sig = None
 
@@ -820,11 +1207,13 @@ class Launcher(tk.Tk):
     def on_download(self):
         if not self.game_dir and not self.choose_dir():
             return
+        self.was_update = self.state == "update"
         self.busy = True
         theme = THEME[self.state][0] if self.state in ("missing", "update") else "red"
         self.progress_color = PROGRESS_COLOR[theme]
         self.main_btn.set_enabled(False)
         self.folder_btn.set_enabled(False)
+        self.source_btn.set_enabled(False)
         self.main_btn.set_progress(0, self.progress_color)
         self.main_btn.set_text("Подключение…")
         self.set_version_text("Подключение к серверу…")
@@ -847,7 +1236,7 @@ class Launcher(tk.Tk):
         sp = f" • {speed:.1f} МБ/с" if speed > 0 else ""
         if total:
             self.main_btn.set_progress(done / total, self.progress_color)
-            self.main_btn.set_text(f"Скачивание {int(done * 100 / total)}%")
+            self.main_btn.set_text(f"{getattr(self, 'verb', 'Скачивание')} {int(done * 100 / total)}%")
             self.set_version_text(f"{src}: {done / 1048576:.0f} / {total / 1048576:.0f} МБ{sp}")
         else:
             self.main_btn.set_text("Скачивание…")
@@ -871,28 +1260,57 @@ class Launcher(tk.Tk):
 
     def worker(self):
         tmp = os.path.join(self.game_dir, "Modules", ".vrg_tmp")      # на том же диске, что и игра
-        error, sig, names, used_name = None, None, [], ""
+        modules_dir = os.path.join(self.game_dir, "Modules")
+        error, sig, names, used_name, summary = None, None, [], "", ""
         try:
             shutil.rmtree(tmp, ignore_errors=True)
             os.makedirs(tmp)
-            srcs = sources()
+            srcs = sources(self.source_choice)
             if not srcs:
-                raise RuntimeError("Не указан ни один источник загрузки (MOD_SOURCES).")
+                raise RuntimeError("Выбранный источник не настроен. Выбери другой кнопкой «Источник».")
             try:
                 sig = remote_signature(normalize_url(srcs[0][1]))
             except Exception:
                 sig = None
-            zip_path = os.path.join(tmp, "mod.zip")
-            used = download_with_fallback(srcs, zip_path, self.on_progress, self.on_status)
-            used_name = srcs[used][0]
-            if used != 0:
-                sig = None          # поставили с запасного источника — версия не гарантирована, при следующей проверке предложим обновить
-            self.ui(lambda: (self.main_btn.set_text("Распаковка 0%"), self.set_version_text("Распаковка файлов…")))
-            extracted = os.path.join(tmp, "x")
-            os.makedirs(extracted)
-            safe_extract(zip_path, extracted, self.on_extract)
-            self.ui(lambda: (self.main_btn.set_text("Установка…"), self.set_version_text("Установка в Modules…")))
-            names = install_mod(extracted, os.path.join(self.game_dir, "Modules"))
+
+            result = None
+            if getattr(self, "was_update", False) and self.installed_modules():
+                self.verb = "Обновление"
+                try:                                   # сначала пробуем обновить только изменившиеся файлы
+                    result, used = delta_update(srcs, modules_dir, os.path.join(tmp, "delta"),
+                                                load_manifest(self.game_dir), self.on_progress, self.on_status)
+                except NoSpace:
+                    raise
+                except Exception:
+                    result = None
+            if result:
+                used_name, names = srcs[used][0], result["names"]
+                save_manifest(self.game_dir, result["manifest"])
+                if result["changed"] or result["removed"]:
+                    summary = f"Обновлено файлов: {result['changed']} ({result['bytes'] / 1048576:.1f} МБ)"
+                    if result["removed"]:
+                        summary += f", удалено устаревших: {result['removed']}"
+                else:
+                    summary = "Все файлы уже актуальны."
+                if used != 0:
+                    sig = None      # обновились с запасного источника — версия не гарантирована
+            else:
+                self.verb = "Скачивание"
+                zip_path = os.path.join(tmp, "mod.zip")
+                used = download_with_fallback(srcs, zip_path, self.on_progress, self.on_status)
+                used_name = srcs[used][0]
+                if used != 0:
+                    sig = None
+                self.ui(lambda: (self.main_btn.set_text("Распаковка 0%"), self.set_version_text("Распаковка файлов…")))
+                extracted = os.path.join(tmp, "x")
+                os.makedirs(extracted)
+                safe_extract(zip_path, extracted, self.on_extract)
+                self.ui(lambda: (self.main_btn.set_text("Установка…"), self.set_version_text("Установка в Modules…")))
+                names = install_mod(extracted, modules_dir)
+                try:
+                    save_manifest(self.game_dir, record_manifest_from_zip(zip_path, modules_dir))
+                except Exception:
+                    pass
         except Exception as e:
             error = str(e)
         finally:
@@ -912,7 +1330,8 @@ class Launcher(tk.Tk):
             if error:
                 messagebox.showerror("Ошибка", error)
             else:
-                messagebox.showinfo("Готово", f"Мод установлен (источник: {used_name}).\nНе забудь включить его в лаунчере игры.")
+                messagebox.showinfo("Готово", (summary + "\n" if summary else "Мод установлен.\n") +
+                                    f"Источник: {used_name}.\nНе забудь включить мод в лаунчере игры.")
         self.ui(done)
 
 
