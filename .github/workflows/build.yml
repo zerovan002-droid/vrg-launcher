@@ -10,6 +10,14 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Put images into assets folder
+        shell: pwsh
+        run: |
+          if (-not (Test-Path assets)) {
+            New-Item -ItemType Directory assets | Out-Null
+            Get-ChildItem -File | Where-Object { $_.Extension -in '.png','.ico' } | Move-Item -Destination assets
+          }
+          (Get-ChildItem assets).Count
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
