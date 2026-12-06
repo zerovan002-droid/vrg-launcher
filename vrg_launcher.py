@@ -36,7 +36,7 @@ except Exception:          # без Pillow кольцо рун будет неп
 # ============================ НАСТРОЙКИ ============================
 MOD_NAME = "VRG MOD"                                   # Название над кнопкой
 MOD_URL = "https://github.com/zerovan002-droid/vrg-launcher/releases/download/mod/VRG_Modpack.zip"   # прямая ссылка на ZIP
-MOD_FOLDER_NAME = "VrgMod"                             # Папка мода в Modules (как в архиве)
+MOD_FOLDER_NAME = "VRG_Modpack"                             # Папка мода в Modules (как в архиве)
 STEAM_APP_ID = "261550"                                # Bannerlord
 GAME_DIR_NAME = "Mount & Blade II Bannerlord"
 # ===================================================================
@@ -206,7 +206,7 @@ def install_mod(extracted, modules_dir):
         items = [(extracted, MOD_FOLDER_NAME)]
     else:
         items = [(os.path.join(extracted, d), d) for d in sorted(os.listdir(extracted))
-                 if os.path.isdir(os.path.join(extracted, d))]
+                 if os.path.isdir(os.path.join(extracted, d)) and not d.startswith(("__MACOSX", "."))]
     if not items:
         raise RuntimeError("В архиве не найдено папок с модом.")
     names = []
@@ -575,12 +575,11 @@ class Launcher(tk.Tk):
         if not md:
             return []
 
-        def ok(n):
-            return os.path.isfile(os.path.join(md, n, "SubModule.xml"))
         names = self.cfg.get("modules", {}).get(self.game_dir, [])
-        if names:
-            return list(names) if all(ok(n) for n in names) else []
-        return [MOD_FOLDER_NAME] if ok(MOD_FOLDER_NAME) else []
+        if names:                                   # ставили лаунчером: достаточно, что папки на месте
+            return list(names) if all(os.path.isdir(os.path.join(md, n)) for n in names) else []
+        # ставили вручную: ищем по SubModule.xml
+        return [MOD_FOLDER_NAME] if os.path.isfile(os.path.join(md, MOD_FOLDER_NAME, "SubModule.xml")) else []
 
     def installed_version(self):
         """None — мода нет; строка — версия из SubModule.xml (или '?')."""
