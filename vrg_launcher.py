@@ -1,9 +1,10 @@
 """
 VRG Launcher — лаунчер мода для Mount & Blade II: Bannerlord.
 
+Мод качается с GitHub Releases, распаковывается лаунчером и ставится в Modules.
 Одна кнопка по центру меняется по статусу мода:
   красная «Скачать»  — мода нет в папке игры;
-  жёлтая «Обновить»  — на Google Диске лежит другая версия;
+  жёлтая «Обновить»  — в релизе GitHub лежит другая версия;
   серебряная «Играть» — всё актуально, запуск игры через Steam.
 
 Собранный exe при первом запуске открывает окно установки (выбор папки).
@@ -19,6 +20,8 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from tkinter import filedialog, messagebox
@@ -32,7 +35,7 @@ except Exception:          # без Pillow кольцо рун будет неп
 
 # ============================ НАСТРОЙКИ ============================
 MOD_NAME = "VRG MOD"                                   # Название над кнопкой
-GDRIVE_FILE_ID = "1ioRYxdj99yURFirrU2IqhyWxzARreCF-"   # ID файла (ZIP!) на Google Диске
+MOD_URL = "https://github.com/zerovan002-droid/vrg-launcher/releases/download/mod/VRG_Modpack.zip"   # прямая ссылка на ZIP
 MOD_FOLDER_NAME = "VrgMod"                             # Папка мода в Modules (как в архиве)
 STEAM_APP_ID = "261550"                                # Bannerlord
 GAME_DIR_NAME = "Mount & Blade II Bannerlord"
@@ -45,7 +48,7 @@ RING_C, RING_DPS = (450, 280), 2.4                     # центр кольца
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 CONFIG_PATH = os.path.join(APP_DIR, "launcher_config.json")
 
-INSTALL_EXE_NAME = APP_TITLE + ".exe"
+INSTALL_EXE_NAME = "VRG_Launcher.exe"
 FLAG_NAME = "vrg_installed.flag"
 DEFAULT_INSTALL_DIR = os.path.join(os.environ.get("LOCALAPPDATA", APP_DIR), "Programs", APP_TITLE)
 
@@ -121,39 +124,52 @@ def find_game_dir():
     return None
 
 
-# ------------------------------------------------------------------ Google Диск
-def drive_url(file_id):
-    return f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
-
-
-def remote_signature(file_id):
-    """Размер файла на Диске без скачивания. Меняется размер — значит, мод обновили."""
-    req = urllib.request.Request(drive_url(file_id), headers={"User-Agent": "Mozilla/5.0", "Range": "bytes=0-0"})
+# ------------------------------------------------------------------ загрузка мода
+def remote_signature(url):
+    """Отпечаток файла на сервере без скачивания. Меняется — значит, мод обновили."""
+    m = re.match(r"https?://github\.com/([^/]+)/([^/]+)/releases/download/([^/]+)/([^/?#]+)", url)
+    if m:
+        owner, repo, tag, asset = m.groups()
+        asset = urllib.parse.unquote(asset)
+        req = urllib.request.Request(f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{tag}",
+                                     headers={"User-Agent": "VRG-Launcher", "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        for a in data.get("assets", []):
+            if a.get("name") == asset:
+                return f"{a['id']}:{a['size']}:{a['updated_at']}"
+        raise RuntimeError("Файл мода не найден в релизе.")
+    req = urllib.request.Request(url, headers={"User-Agent": "VRG-Launcher", "Range": "bytes=0-0"})
     with urllib.request.urlopen(req, timeout=15) as resp:
-        if "text/html" in resp.headers.get("Content-Type", ""):
-            raise RuntimeError("Google Диск вернул страницу вместо файла.")
-        total = None
         cr = resp.headers.get("Content-Range")
-        if cr and "/" in cr:
-            total = cr.rsplit("/", 1)[1].strip()
+        total = cr.rsplit("/", 1)[1].strip() if cr and "/" in cr else resp.headers.get("Content-Length")
         if not total or total == "*":
-            total = resp.headers.get("Content-Length")
-        if not total:
             raise RuntimeError("Не удалось узнать размер файла.")
         return f"size:{total}"
 
 
-def download_from_gdrive(file_id, dest, progress):
-    req = urllib.request.Request(drive_url(file_id), headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
+def download_file(url, dest, progress):
+    req = urllib.request.Request(url, headers={"User-Agent": "VRG-Launcher"})
+    try:
+        resp = urllib.request.urlopen(req, timeout=30)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Не удалось скачать мод (ошибка {e.code}).\nПроверь, что файл есть в релизе и репозиторий публичный.")
+    except urllib.error.URLError:
+        raise RuntimeError("Нет связи с сервером. Проверь интернет.")
+    with resp:
         if "text/html" in resp.headers.get("Content-Type", ""):
-            raise RuntimeError("Google Диск вернул страницу вместо файла.\n"
-                               "Проверь ID и доступ: «Все, у кого есть ссылка».")
+            raise RuntimeError("Сервер вернул страницу вместо файла.")
         total = int(resp.headers.get("Content-Length") or 0)
+        if total:
+            free = shutil.disk_usage(os.path.dirname(dest)).free
+            need = int(total * 2.3)             # архив + распакованное
+            if free < need:
+                raise RuntimeError(f"Недостаточно места на диске: нужно около {need / 2**30:.1f} ГБ, "
+                                   f"свободно {free / 2**30:.1f} ГБ.")
         done = 0
         with open(dest, "wb") as out:
             while True:
-                chunk = resp.read(256 * 1024)
+                chunk = resp.read(1024 * 1024)
                 if not chunk:
                     break
                 out.write(chunk)
@@ -161,33 +177,46 @@ def download_from_gdrive(file_id, dest, progress):
                 progress(done, total)
 
 
-def safe_extract(zip_path, target):
+def safe_extract(zip_path, target, progress=None):
     if not zipfile.is_zipfile(zip_path):
-        raise RuntimeError("Файл на Google Диске не является ZIP-архивом (похоже на RAR или 7z).\n"
-                           "Перепакуй мод в формат .zip и загрузи на Диск заново.")
+        raise RuntimeError("Скачанный файл не является ZIP-архивом (похоже на RAR или 7z).\n"
+                           "Перепакуй мод в формат .zip и загрузи в релиз заново.")
     target = os.path.abspath(target)
     with zipfile.ZipFile(zip_path) as z:
-        for member in z.namelist():
-            dest = os.path.abspath(os.path.join(target, member))
+        infos = z.infolist()
+        for i in infos:
+            dest = os.path.abspath(os.path.join(target, i.filename))
             if not dest.startswith(target + os.sep) and dest != target:
-                raise RuntimeError("Небезопасный путь в архиве: " + member)
-        z.extractall(target)
+                raise RuntimeError("Небезопасный путь в архиве: " + i.filename)
+        total = sum(i.file_size for i in infos) or 1
+        done, last = 0, -1
+        for i in infos:
+            z.extract(i, target)
+            done += i.file_size
+            step = int(done * 200 / total)
+            if progress and step != last:
+                last = step
+                progress(done / total)
 
 
 def install_mod(extracted, modules_dir):
+    """Переносит папки модулей из распакованного архива в Modules. Возвращает их имена."""
     os.makedirs(modules_dir, exist_ok=True)
     if os.path.isfile(os.path.join(extracted, "SubModule.xml")):
         items = [(extracted, MOD_FOLDER_NAME)]
     else:
-        items = [(os.path.join(extracted, d), d) for d in os.listdir(extracted)
+        items = [(os.path.join(extracted, d), d) for d in sorted(os.listdir(extracted))
                  if os.path.isdir(os.path.join(extracted, d))]
     if not items:
         raise RuntimeError("В архиве не найдено папок с модом.")
+    names = []
     for src, name in items:
         dst = os.path.join(modules_dir, name)
         if os.path.isdir(dst):
             shutil.rmtree(dst)
-        shutil.copytree(src, dst)
+        shutil.move(src, dst)
+        names.append(name)
+    return names
 
 
 def decide_state(has_game, installed, saved_sig, remote_sig, checking):
@@ -375,7 +404,7 @@ class InstallerWindow(tk.Tk):
         cv.create_text(150, 50, text=APP_TITLE, anchor="w", fill="#cfd9e4", font=(fam, 28, "bold"))
         cv.create_text(150, 88, text="Установка лаунчера", anchor="w", fill="#9aabbd", font=(fam, 14))
 
-        cv.create_rectangle(30, 126, 612, 336, fill="#071a20", outline="#2a6a70")
+        cv.create_rectangle(30, 126, 612, 292, fill="#071a20", outline="#2a6a70")
         cv.create_text(48, 138, text="Папка установки:", anchor="nw", fill="#9aabbd", font=(fam, 12))
         self.path_var = tk.StringVar(value=saved_install_dir() or DEFAULT_INSTALL_DIR)
         self.entry = tk.Entry(self, textvariable=self.path_var, bg="#0b252c", fg="#dfe8f0", insertbackground="#dfe8f0",
@@ -383,25 +412,15 @@ class InstallerWindow(tk.Tk):
                               highlightbackground="#2a6a70", highlightcolor="#7fb0c4")
         cv.create_window(48, 164, window=self.entry, anchor="nw", width=396, height=30)
 
-        self.v_desktop, self.v_start, self.v_run = tk.BooleanVar(value=True), tk.BooleanVar(value=True), tk.BooleanVar(value=True)
-        for i, (text, var) in enumerate([("Ярлык на рабочем столе", self.v_desktop),
-                                         ("Ярлык в меню «Пуск»", self.v_start),
-                                         ("Запустить лаунчер после установки", self.v_run)]):
-            cb = tk.Checkbutton(self, text=text, variable=var, bg="#071a20", fg="#c3cfdb", selectcolor="#0b252c",
-                                activebackground="#071a20", activeforeground="#ffffff", font=(fam, 11),
-                                highlightthickness=0, bd=0)
-            cv.create_window(46, 214 + i * 30, window=cb, anchor="nw")
-
-        self.bar_bg = cv.create_rectangle(48, 316, 594, 324, outline="#2a6a70", fill="#06141a")
-        self.bar = cv.create_rectangle(49, 317, 49, 323, outline="", fill="#9fb4cc", state="hidden")
+        self.bar_bg = cv.create_rectangle(48, 252, 594, 260, outline="#2a6a70", fill="#06141a")
+        self.bar = cv.create_rectangle(49, 253, 49, 259, outline="", fill="#9fb4cc", state="hidden")
 
         sets = {"s": {st: tk.PhotoImage(file=res(f"sbtn_{st}.png")) for st in ("normal", "hover", "pressed", "disabled")}}
         self._sets = sets
         f = (fam, 12, "bold")
         self.b_browse = RectButton(cv, 530, 179, sets, "s", "Обзор…", f, self.browse)
-        self.b_install = RectButton(cv, 200, 376, sets, "s", "Установить", f, self.install)
-        self.b_portable = RectButton(cv, 440, 376, sets, "s", "Без установки", f, self.portable)
-        self.buttons = [self.b_browse, self.b_install, self.b_portable]
+        self.b_install = RectButton(cv, 320, 346, sets, "s", "Установить", f, self.install)
+        self.buttons = [self.b_browse, self.b_install]
         wire_buttons(cv, self.buttons)
 
     def browse(self):
@@ -410,13 +429,9 @@ class InstallerWindow(tk.Tk):
             d = os.path.normpath(d)
             self.path_var.set(d if os.path.basename(d).lower() == APP_TITLE.lower() else os.path.join(d, APP_TITLE))
 
-    def portable(self):
-        self.result = "portable"
-        self.destroy()
-
     def _progress(self, frac):
         self.cv.itemconfig(self.bar, state="normal")
-        self.cv.coords(self.bar, 49, 317, 49 + 544 * frac, 323)
+        self.cv.coords(self.bar, 49, 253, 49 + 544 * frac, 259)
         self.update_idletasks()
 
     def install(self):
@@ -442,7 +457,7 @@ class InstallerWindow(tk.Tk):
                         self._progress(done / total)
             with open(os.path.join(target, FLAG_NAME), "w", encoding="utf-8") as f:
                 f.write("installed")
-            make_shortcuts(exe_dst, target, self.v_desktop.get(), self.v_start.get())
+            make_shortcuts(exe_dst, target, True, True)
             save_install_dir(target)
         except PermissionError:
             messagebox.showerror("Ошибка", "Нет прав на запись в эту папку или лаунчер уже запущен оттуда.\n"
@@ -455,12 +470,10 @@ class InstallerWindow(tk.Tk):
             for b in self.buttons:
                 b.set_enabled(True)
             return
-        messagebox.showinfo(APP_TITLE, "Лаунчер установлен в:\n" + target)
-        if self.v_run.get():
-            try:
-                subprocess.Popen([exe_dst], cwd=target, creationflags=0x00000008)
-            except Exception as e:
-                messagebox.showerror("Ошибка", f"Не удалось запустить лаунчер: {e}")
+        try:
+            subprocess.Popen([exe_dst], cwd=target, creationflags=0x00000008)
+        except Exception as e:
+            messagebox.showerror("Ошибка", f"Лаунчер установлен в {target}, но запустить его не удалось: {e}")
         self.result = "installed"
         self.destroy()
 
@@ -553,19 +566,30 @@ class Launcher(tk.Tk):
         self.after(max(10, 50 - spent), self.spin)
 
     # ---------- состояние мода ----------
-    def mod_path(self):
-        return os.path.join(self.game_dir, "Modules", MOD_FOLDER_NAME) if self.game_dir else None
+    def modules_dir(self):
+        return os.path.join(self.game_dir, "Modules") if self.game_dir else None
+
+    def installed_modules(self):
+        """Имена установленных папок мода; пусто — мод не установлен или повреждён."""
+        md = self.modules_dir()
+        if not md:
+            return []
+
+        def ok(n):
+            return os.path.isfile(os.path.join(md, n, "SubModule.xml"))
+        names = self.cfg.get("modules", {}).get(self.game_dir, [])
+        if names:
+            return list(names) if all(ok(n) for n in names) else []
+        return [MOD_FOLDER_NAME] if ok(MOD_FOLDER_NAME) else []
 
     def installed_version(self):
         """None — мода нет; строка — версия из SubModule.xml (или '?')."""
-        p = self.mod_path()
-        if not p:
+        mods = self.installed_modules()
+        if not mods:
             return None
-        xml = os.path.join(p, "SubModule.xml")
-        if not os.path.isfile(xml):
-            return None
+        main = MOD_FOLDER_NAME if MOD_FOLDER_NAME in mods else mods[0]
         try:
-            with open(xml, encoding="utf-8-sig", errors="ignore") as f:
+            with open(os.path.join(self.modules_dir(), main, "SubModule.xml"), encoding="utf-8-sig", errors="ignore") as f:
                 m = re.search(r'<Version\s+value="([^"]+)"', f.read())
             return m.group(1) if m else "?"
         except Exception:
@@ -603,7 +627,7 @@ class Launcher(tk.Tk):
         self.set_version_text(msg)
 
         if self.game_dir:
-            self.cv.itemconfig(self.path_id, text="Мод будет установлен в:\n" + self.mod_path())
+            self.cv.itemconfig(self.path_id, text="Мод будет установлен в:\n" + self.modules_dir())
         else:
             self.cv.itemconfig(self.path_id, text="Папка игры не выбрана")
 
@@ -613,7 +637,7 @@ class Launcher(tk.Tk):
 
         def work():
             try:
-                sig = remote_signature(GDRIVE_FILE_ID)
+                sig = remote_signature(MOD_URL)
             except Exception:
                 sig = None
 
@@ -675,7 +699,7 @@ class Launcher(tk.Tk):
         self.folder_btn.set_enabled(False)
         self.main_btn.set_progress(0, self.progress_color)
         self.main_btn.set_text("Подключение…")
-        self.set_version_text("Подключение к Google Диску…")
+        self.set_version_text("Подключение к серверу…")
         threading.Thread(target=self.worker, daemon=True).start()
 
     def on_progress(self, done, total):
@@ -689,18 +713,35 @@ class Launcher(tk.Tk):
                 self.set_version_text(f"{done / 1048576:.1f} МБ")
         self.ui(upd)
 
+    def on_extract(self, frac):
+        def upd():
+            self.main_btn.set_progress(frac, self.progress_color)
+            self.main_btn.set_text(f"Распаковка {int(frac * 100)}%")
+        self.ui(upd)
+
     def worker(self):
-        tmp = tempfile.mkdtemp(prefix="bl_mod_")
-        error, sig = None, None
+        tmp = os.path.join(self.game_dir, "Modules", ".vrg_tmp")      # на том же диске, что и игра
+        error, sig, names = None, None, []
         try:
+            shutil.rmtree(tmp, ignore_errors=True)
+            os.makedirs(tmp)
+            try:
+                sig = remote_signature(MOD_URL)
+            except Exception:
+                sig = None
             zip_path = os.path.join(tmp, "mod.zip")
-            download_from_gdrive(GDRIVE_FILE_ID, zip_path, self.on_progress)
-            sig = f"size:{os.path.getsize(zip_path)}"
-            self.ui(lambda: (self.main_btn.set_text("Установка…"), self.set_version_text("Распаковка и установка…")))
+            download_file(MOD_URL, zip_path, self.on_progress)
+            self.ui(lambda: (self.main_btn.set_text("Распаковка 0%"), self.set_version_text("Распаковка файлов…")))
             extracted = os.path.join(tmp, "x")
             os.makedirs(extracted)
-            safe_extract(zip_path, extracted)
-            install_mod(extracted, os.path.join(self.game_dir, "Modules"))
+            safe_extract(zip_path, extracted, self.on_extract)
+            self.ui(lambda: (self.main_btn.set_text("Установка…"), self.set_version_text("Установка в Modules…")))
+            names = install_mod(extracted, os.path.join(self.game_dir, "Modules"))
+            if sig is None:
+                try:
+                    sig = remote_signature(MOD_URL)
+                except Exception:
+                    sig = None
         except Exception as e:
             error = str(e)
         finally:
@@ -709,9 +750,11 @@ class Launcher(tk.Tk):
         def done():
             self.busy = False
             if error is None:
-                self.cfg.setdefault("installed", {})[self.game_dir] = sig
+                self.cfg.setdefault("modules", {})[self.game_dir] = names
+                if sig:
+                    self.cfg.setdefault("installed", {})[self.game_dir] = sig
+                    self.remote_sig = sig
                 save_config(self.cfg)
-                self.remote_sig = sig
             self.refresh_state()
             if error:
                 messagebox.showerror("Ошибка", error)
@@ -722,10 +765,8 @@ class Launcher(tk.Tk):
 
 def main():
     if getattr(sys, "frozen", False) and not os.path.exists(os.path.join(APP_DIR, FLAG_NAME)):
-        inst = InstallerWindow()
-        inst.mainloop()
-        if inst.result != "portable":
-            return
+        InstallerWindow().mainloop()
+        return
     Launcher().mainloop()
 
 
