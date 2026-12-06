@@ -1,7 +1,7 @@
 """
 VRG Launcher — лаунчер мода для Mount & Blade II: Bannerlord.
 
-Мод качается с GitHub Releases, распаковывается лаунчером и ставится в Modules.
+Мод качается с GitHub (запасной источник — Google Диск), распаковывается лаунчером и ставится в Modules.
 Одна кнопка по центру меняется по статусу мода:
   красная «Скачать»  — мода нет в папке игры;
   жёлтая «Обновить»  — в релизе GitHub лежит другая версия;
@@ -35,7 +35,10 @@ except Exception:          # без Pillow кольцо рун будет неп
 
 # ============================ НАСТРОЙКИ ============================
 MOD_NAME = "VRG MOD"                                   # Название над кнопкой
-MOD_URL = "https://github.com/zerovan002-droid/vrg-launcher/releases/download/mod/VRG_Modpack.zip"   # прямая ссылка на ZIP
+MOD_SOURCES = [                                        # источники по порядку: если первый не сработал — берётся следующий
+    ("GitHub", "https://github.com/zerovan002-droid/vrg-launcher/releases/download/mod/VRG_Modpack.zip"),
+    ("Google Диск", "https://drive.google.com/file/d/1WV-ua8_z1eDAGIncBkaFU9Nq2bSnsAUx/view?usp=sharing"),   # ZIP, доступ «Все, у кого есть ссылка»
+]
 MOD_FOLDER_NAME = "VRG_Modpack"                             # Папка мода в Modules (как в архиве)
 STEAM_APP_ID = "261550"                                # Bannerlord
 GAME_DIR_NAME = "Mount & Blade II Bannerlord"
@@ -148,6 +151,23 @@ def remote_signature(url):
         return f"size:{total}"
 
 
+class NoSpace(RuntimeError):
+    """Не хватает места на диске — другой источник не поможет."""
+
+
+def sources():
+    return [(n, u) for n, u in MOD_SOURCES if u and "ВСТАВЬ" not in u]
+
+
+def normalize_url(url):
+    """Ссылку Google Диска вида .../file/d/ID/view превращает в прямую ссылку на скачивание."""
+    if "drive.google.com" in url or "drive.usercontent.google.com" in url:
+        m = re.search(r"/file/d/([\w-]+)", url) or re.search(r"[?&]id=([\w-]+)", url)
+        if m:
+            return f"https://drive.usercontent.google.com/download?id={m.group(1)}&export=download&confirm=t"
+    return url
+
+
 def download_file(url, dest, progress):
     req = urllib.request.Request(url, headers={"User-Agent": "VRG-Launcher"})
     try:
@@ -164,7 +184,7 @@ def download_file(url, dest, progress):
             free = shutil.disk_usage(os.path.dirname(dest)).free
             need = int(total * 2.3)             # архив + распакованное
             if free < need:
-                raise RuntimeError(f"Недостаточно места на диске: нужно около {need / 2**30:.1f} ГБ, "
+                raise NoSpace(f"Недостаточно места на диске: нужно около {need / 2**30:.1f} ГБ, "
                                    f"свободно {free / 2**30:.1f} ГБ.")
         done = 0
         with open(dest, "wb") as out:
@@ -175,6 +195,31 @@ def download_file(url, dest, progress):
                 out.write(chunk)
                 done += len(chunk)
                 progress(done, total)
+        if total and done != total:
+            raise RuntimeError("Скачивание оборвалось, файл получен не полностью.")
+
+
+def download_with_fallback(srcs, dest, progress, status):
+    """Пробует источники по очереди. Возвращает номер сработавшего источника."""
+    errors = []
+    for idx, (name, url) in enumerate(srcs):
+        try:
+            status(f"Подключение: {name}…", name)
+            download_file(normalize_url(url), dest, progress)
+            if not zipfile.is_zipfile(dest):
+                raise RuntimeError("Скачанный файл не является ZIP-архивом.")
+            return idx
+        except NoSpace:
+            raise
+        except Exception as e:
+            errors.append(f"{name}: {str(e).splitlines()[0]}")
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
+            if idx + 1 < len(srcs):
+                status(f"{name} недоступен — пробую {srcs[idx + 1][0]}…", srcs[idx + 1][0])
+    raise RuntimeError("Не удалось скачать мод ни из одного источника:\n" + "\n".join(errors))
 
 
 def safe_extract(zip_path, target, progress=None):
@@ -636,7 +681,7 @@ class Launcher(tk.Tk):
 
         def work():
             try:
-                sig = remote_signature(MOD_URL)
+                sig = remote_signature(normalize_url(sources()[0][1]))
             except Exception:
                 sig = None
 
@@ -703,13 +748,23 @@ class Launcher(tk.Tk):
 
     def on_progress(self, done, total):
         def upd():
+            src = getattr(self, "cur_source", "")
             if total:
                 self.main_btn.set_progress(done / total, self.progress_color)
                 self.main_btn.set_text(f"Скачивание {int(done * 100 / total)}%")
-                self.set_version_text(f"{done / 1048576:.1f} / {total / 1048576:.1f} МБ")
+                self.set_version_text(f"{src}: {done / 1048576:.0f} / {total / 1048576:.0f} МБ")
             else:
                 self.main_btn.set_text("Скачивание…")
-                self.set_version_text(f"{done / 1048576:.1f} МБ")
+                self.set_version_text(f"{src}: {done / 1048576:.0f} МБ")
+        self.ui(upd)
+
+    def on_status(self, text, src):
+        self.cur_source = src
+
+        def upd():
+            self.set_version_text(text)
+            self.main_btn.set_progress(0, self.progress_color)
+            self.main_btn.set_text("Подключение…")
         self.ui(upd)
 
     def on_extract(self, frac):
@@ -720,27 +775,28 @@ class Launcher(tk.Tk):
 
     def worker(self):
         tmp = os.path.join(self.game_dir, "Modules", ".vrg_tmp")      # на том же диске, что и игра
-        error, sig, names = None, None, []
+        error, sig, names, used_name = None, None, [], ""
         try:
             shutil.rmtree(tmp, ignore_errors=True)
             os.makedirs(tmp)
+            srcs = sources()
+            if not srcs:
+                raise RuntimeError("Не указан ни один источник загрузки (MOD_SOURCES).")
             try:
-                sig = remote_signature(MOD_URL)
+                sig = remote_signature(normalize_url(srcs[0][1]))
             except Exception:
                 sig = None
             zip_path = os.path.join(tmp, "mod.zip")
-            download_file(MOD_URL, zip_path, self.on_progress)
+            used = download_with_fallback(srcs, zip_path, self.on_progress, self.on_status)
+            used_name = srcs[used][0]
+            if used != 0:
+                sig = None          # поставили с запасного источника — версия не гарантирована, при следующей проверке предложим обновить
             self.ui(lambda: (self.main_btn.set_text("Распаковка 0%"), self.set_version_text("Распаковка файлов…")))
             extracted = os.path.join(tmp, "x")
             os.makedirs(extracted)
             safe_extract(zip_path, extracted, self.on_extract)
             self.ui(lambda: (self.main_btn.set_text("Установка…"), self.set_version_text("Установка в Modules…")))
             names = install_mod(extracted, os.path.join(self.game_dir, "Modules"))
-            if sig is None:
-                try:
-                    sig = remote_signature(MOD_URL)
-                except Exception:
-                    sig = None
         except Exception as e:
             error = str(e)
         finally:
@@ -753,12 +809,14 @@ class Launcher(tk.Tk):
                 if sig:
                     self.cfg.setdefault("installed", {})[self.game_dir] = sig
                     self.remote_sig = sig
+                else:
+                    self.cfg.get("installed", {}).pop(self.game_dir, None)
                 save_config(self.cfg)
             self.refresh_state()
             if error:
                 messagebox.showerror("Ошибка", error)
             else:
-                messagebox.showinfo("Готово", "Мод установлен.\nНе забудь включить его в лаунчере игры.")
+                messagebox.showinfo("Готово", f"Мод установлен (источник: {used_name}).\nНе забудь включить его в лаунчере игры.")
         self.ui(done)
 
 
