@@ -168,8 +168,13 @@ def normalize_url(url):
     return url
 
 
-def download_file(url, dest, progress):
-    req = urllib.request.Request(url, headers={"User-Agent": "VRG-Launcher"})
+DOWNLOAD_CONNECTIONS = 6          # сколько параллельных соединений использовать при скачивании
+UA = {"User-Agent": "VRG-Launcher"}
+
+
+def _probe(url):
+    """Узнаёт размер файла и умеет ли сервер отдавать части (Range). Возвращает (размер, умеет_ли_части)."""
+    req = urllib.request.Request(url, headers={**UA, "Range": "bytes=0-0"})
     try:
         resp = urllib.request.urlopen(req, timeout=30)
     except urllib.error.HTTPError as e:
@@ -179,13 +184,22 @@ def download_file(url, dest, progress):
     with resp:
         if "text/html" in resp.headers.get("Content-Type", ""):
             raise RuntimeError("Сервер вернул страницу вместо файла.")
+        cr = resp.headers.get("Content-Range")
+        if resp.status == 206 and cr and "/" in cr and cr.rsplit("/", 1)[1].strip().isdigit():
+            return int(cr.rsplit("/", 1)[1]), True
+        return int(resp.headers.get("Content-Length") or 0), False
+
+
+def _download_single(url, dest, progress):
+    req = urllib.request.Request(url, headers=UA)
+    try:
+        resp = urllib.request.urlopen(req, timeout=30)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Не удалось скачать мод (ошибка {e.code}).")
+    except urllib.error.URLError:
+        raise RuntimeError("Нет связи с сервером. Проверь интернет.")
+    with resp:
         total = int(resp.headers.get("Content-Length") or 0)
-        if total:
-            free = shutil.disk_usage(os.path.dirname(dest)).free
-            need = int(total * 2.3)             # архив + распакованное
-            if free < need:
-                raise NoSpace(f"Недостаточно места на диске: нужно около {need / 2**30:.1f} ГБ, "
-                                   f"свободно {free / 2**30:.1f} ГБ.")
         done = 0
         with open(dest, "wb") as out:
             while True:
@@ -197,6 +211,75 @@ def download_file(url, dest, progress):
                 progress(done, total)
         if total and done != total:
             raise RuntimeError("Скачивание оборвалось, файл получен не полностью.")
+
+
+def _download_parallel(url, dest, total, progress, n):
+    """Качает файл n кусками одновременно; оборвавшийся кусок докачивается с того же места."""
+    with open(dest, "wb") as f:
+        f.truncate(total)
+    seg = -(-total // n)
+    ranges = [(i * seg, min(total - 1, (i + 1) * seg - 1)) for i in range(n) if i * seg < total]
+    lock = threading.Lock()
+    stop = threading.Event()
+    state = {"done": 0, "err": None}
+
+    def worker(start, end):
+        pos, tries = start, 0
+        try:
+            with open(dest, "r+b") as f:
+                while pos <= end and not stop.is_set():
+                    try:
+                        req = urllib.request.Request(url, headers={**UA, "Range": f"bytes={pos}-{end}"})
+                        with urllib.request.urlopen(req, timeout=30) as r:
+                            if r.status != 206:
+                                raise RuntimeError("Сервер не поддержал загрузку по частям")
+                            f.seek(pos)
+                            while pos <= end and not stop.is_set():
+                                chunk = r.read(min(512 * 1024, end - pos + 1))
+                                if not chunk:
+                                    raise OSError("соединение закрыто раньше времени")
+                                f.write(chunk)
+                                pos += len(chunk)
+                                tries = 0
+                                with lock:
+                                    state["done"] += len(chunk)
+                                    d = state["done"]
+                                progress(d, total)
+                    except Exception as e:
+                        if stop.is_set():
+                            return
+                        tries += 1
+                        if tries > 5:
+                            raise e
+                        time.sleep(min(2 * tries, 8))
+        except Exception as e:
+            with lock:
+                state["err"] = state["err"] or e
+            stop.set()
+
+    threads = [threading.Thread(target=worker, args=r, daemon=True) for r in ranges]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if state["err"] is not None:
+        raise RuntimeError(f"Скачивание оборвалось: {state['err']}")
+    if state["done"] != total:
+        raise RuntimeError("Скачивание оборвалось, файл получен не полностью.")
+
+
+def download_file(url, dest, progress):
+    total, ranged = _probe(url)
+    if total:
+        free = shutil.disk_usage(os.path.dirname(dest)).free
+        need = int(total * 2.3)             # архив + распакованное
+        if free < need:
+            raise NoSpace(f"Недостаточно места на диске: нужно около {need / 2**30:.1f} ГБ, "
+                          f"свободно {free / 2**30:.1f} ГБ.")
+    if ranged and total > 8 * 1024 * 1024 and DOWNLOAD_CONNECTIONS > 1:
+        _download_parallel(url, dest, total, progress, DOWNLOAD_CONNECTIONS)
+    else:
+        _download_single(url, dest, progress)
 
 
 def download_with_fallback(srcs, dest, progress, status):
@@ -550,6 +633,7 @@ class Launcher(tk.Tk):
         else:
             self.game_dir = None
         self.busy = self.checking = False
+        self._hist = []
         self.remote_sig = None
         self.state = "missing"
 
@@ -747,19 +831,31 @@ class Launcher(tk.Tk):
         threading.Thread(target=self.worker, daemon=True).start()
 
     def on_progress(self, done, total):
-        def upd():
-            src = getattr(self, "cur_source", "")
-            if total:
-                self.main_btn.set_progress(done / total, self.progress_color)
-                self.main_btn.set_text(f"Скачивание {int(done * 100 / total)}%")
-                self.set_version_text(f"{src}: {done / 1048576:.0f} / {total / 1048576:.0f} МБ")
-            else:
-                self.main_btn.set_text("Скачивание…")
-                self.set_version_text(f"{src}: {done / 1048576:.0f} МБ")
-        self.ui(upd)
+        now = time.monotonic()
+        if now - getattr(self, "_last_ui", 0) < 0.12 and done < total:
+            return                          # не засоряем окно слишком частыми обновлениями
+        self._last_ui = now
+        self.ui(lambda: self._show_progress(done, total, now))
+
+    def _show_progress(self, done, total, now):
+        hist = self._hist
+        hist.append((now, done))
+        while len(hist) > 2 and now - hist[0][0] > 4:
+            hist.pop(0)
+        speed = (done - hist[0][1]) / (now - hist[0][0]) / 1048576 if now > hist[0][0] else 0
+        src = getattr(self, "cur_source", "")
+        sp = f" • {speed:.1f} МБ/с" if speed > 0 else ""
+        if total:
+            self.main_btn.set_progress(done / total, self.progress_color)
+            self.main_btn.set_text(f"Скачивание {int(done * 100 / total)}%")
+            self.set_version_text(f"{src}: {done / 1048576:.0f} / {total / 1048576:.0f} МБ{sp}")
+        else:
+            self.main_btn.set_text("Скачивание…")
+            self.set_version_text(f"{src}: {done / 1048576:.0f} МБ{sp}")
 
     def on_status(self, text, src):
         self.cur_source = src
+        self._hist = []
 
         def upd():
             self.set_version_text(text)
