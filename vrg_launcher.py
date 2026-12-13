@@ -9,6 +9,7 @@ VRG Launcher — лаунчер мода для Mount & Blade II: Bannerlord.
 
 Собранный exe при первом запуске открывает окно установки (выбор папки).
 """
+import hashlib
 import io
 import json
 import math
@@ -37,12 +38,19 @@ except Exception:          # без Pillow кольцо рун будет неп
     HAVE_PIL = False
 
 # ============================ НАСТРОЙКИ ============================
-MOD_NAME = "VRG MOD"                                   # Название над кнопкой
-MOD_SOURCES = [                                        # (ключ, название, ссылка) — по порядку; в режиме «Авто» при сбое берётся следующий
-    ("github", "GitHub", "https://github.com/zerovan002-droid/vrg-launcher/releases/download/mod/VRG_Modpack.zip"),
-    ("drive", "Google Диск", "https://drive.google.com/file/d/1WV-ua8_z1eDAGIncBkaFU9Nq2bSnsAUx/view?usp=sharing"),   # ZIP, доступ «Все, у кого есть ссылка»
+MODS = [          # вкладки лаунчера (первая — основная). tab_w — ширина кнопки-вкладки: 92, 132, 176 или 220
+    {"id": "vrg", "tab": "VRG", "tab_w": 92, "title": "VRG MOD", "folder": "VRG_Modpack",
+     "sources": [                                        # (ключ, название, ссылка) — по порядку; в режиме «Авто» при сбое берётся следующий
+         ("github", "GitHub", "https://github.com/zerovan002-droid/vrg-launcher/releases/download/mod/VRG_Modpack.zip"),
+         ("drive", "Google Диск", "https://drive.google.com/file/d/1WV-ua8_z1eDAGIncBkaFU9Nq2bSnsAUx/view?usp=sharing"),
+     ]},
+    {"id": "ranked", "tab": "Ranked Bannerlord", "tab_w": 176, "title": "RANKED BANNERLORD", "folder": "RankedBannerlord",
+     "sources": [
+         ("drive", "Google Диск", "https://drive.google.com/file/d/18vnPCHLYZPUMqE0PFvpl4YLZenKp85bO/view?usp=sharing"),
+     ]},
 ]
-MOD_FOLDER_NAME = "VRG_Modpack"                             # Папка мода в Modules (как в архиве)
+# folder — имя папки мода в Modules (как в архиве; нужно, только если файлы лежат в ZIP без общей папки)
+MOD_NAME, MOD_SOURCES, MOD_FOLDER_NAME = MODS[0]["title"], MODS[0]["sources"], MODS[0]["folder"]   # для совместимости
 STEAM_APP_ID = "261550"                                # Bannerlord
 GAME_DIR_NAME = "Mount & Blade II Bannerlord"
 # ===================================================================
@@ -158,13 +166,13 @@ class NoSpace(RuntimeError):
     """Не хватает места на диске — другой источник не поможет."""
 
 
-def valid_sources():
-    return [(k, n, u) for k, n, u in MOD_SOURCES if u and "ВСТАВЬ" not in u]
+def valid_sources(mod=None):
+    return [(k, n, u) for k, n, u in (mod or MODS[0])["sources"] if u and "ВСТАВЬ" not in u]
 
 
-def sources(choice="auto"):
+def sources(choice="auto", mod=None):
     """Список (название, ссылка). choice: 'auto' — все по порядку, иначе только выбранный источник."""
-    allsrc = valid_sources()
+    allsrc = valid_sources(mod)
     if choice != "auto":
         allsrc = [x for x in allsrc if x[0] == choice]
     return [(n, u) for _, n, u in allsrc]
@@ -189,7 +197,7 @@ def _probe(url):
     try:
         resp = urllib.request.urlopen(req, timeout=30)
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"Не удалось скачать мод (ошибка {e.code}).\nПроверь, что файл есть в релизе и репозиторий публичный.")
+        raise RuntimeError(f"Не удалось скачать файл (ошибка {e.code}).\nПроверь, что файл есть в релизе и репозиторий публичный.")
     except urllib.error.URLError:
         raise RuntimeError("Нет связи с сервером. Проверь интернет.")
     with resp:
@@ -206,7 +214,7 @@ def _download_single(url, dest, progress):
     try:
         resp = urllib.request.urlopen(req, timeout=30)
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"Не удалось скачать мод (ошибка {e.code}).")
+        raise RuntimeError(f"Не удалось скачать файл (ошибка {e.code}).")
     except urllib.error.URLError:
         raise RuntimeError("Нет связи с сервером. Проверь интернет.")
     with resp:
@@ -346,9 +354,9 @@ def save_manifest(game_dir, manifest):
         pass
 
 
-def map_name(name, flat):
+def map_name(name, flat, folder=None):
     """Имя файла в архиве -> путь относительно Modules (с прямыми слэшами)."""
-    return f"{MOD_FOLDER_NAME}/{name}" if flat else name
+    return f"{folder or MOD_FOLDER_NAME}/{name}" if flat else name
 
 
 def crc_of_file(path):
@@ -474,7 +482,7 @@ def _extract_entry(rd, info, out_path):
     return consumed
 
 
-def _run_blocks(url, blocks, ends, stage_dir, flat, progress, n_conn):
+def _run_blocks(url, blocks, ends, stage_dir, flat, progress, n_conn, folder=None):
     total = sum(ends[b[-1].filename] - b[0].header_offset for b in blocks)
     lock, stop = threading.Lock(), threading.Event()
     state = {"done": 0, "err": None}
@@ -502,7 +510,7 @@ def _run_blocks(url, blocks, ends, stage_dir, flat, progress, n_conn):
                         if info.header_offset > pos:
                             rd.skip(info.header_offset - pos)
                             add(info.header_offset - pos)
-                        rel = map_name(info.filename, flat)
+                        rel = map_name(info.filename, flat, folder)
                         used = _extract_entry(rd, info, os.path.join(stage_dir, *rel.split("/")))
                         add(used)
                         pos = info.header_offset + used
@@ -542,7 +550,7 @@ def _run_blocks(url, blocks, ends, stage_dir, flat, progress, n_conn):
         raise RuntimeError(f"Скачивание оборвалось: {state['err']}")
 
 
-def _delta_from_source(url, modules_dir, stage_dir, manifest_old, progress, status, name):
+def _delta_from_source(url, modules_dir, stage_dir, manifest_old, progress, status, name, folder=None):
     total, ranged = _probe(url)
     if not ranged or not total:
         raise NoDelta("Сервер не поддерживает загрузку по частям")
@@ -566,7 +574,7 @@ def _delta_from_source(url, modules_dir, stage_dir, manifest_old, progress, stat
     for i in infos:
         if (i.flag_bits & 1) or i.compress_type not in (0, 8):
             raise NoDelta("В архиве есть зашифрованные или нестандартно сжатые файлы")
-        rel = map_name(i.filename, flat)
+        rel = map_name(i.filename, flat, folder)
         local = os.path.abspath(os.path.join(modules_dir, *rel.split("/")))
         if not local.startswith(root + os.sep):
             raise RuntimeError("Небезопасный путь в архиве: " + i.filename)
@@ -601,11 +609,11 @@ def _delta_from_source(url, modules_dir, stage_dir, manifest_old, progress, stat
                 cur = [i]
         blocks.append(cur)
         status(f"Обновление: {len(need)} файл(ов), {need_bytes / 1048576:.1f} МБ ({name})…", name)
-        _run_blocks(url, blocks, ends, stage_dir, flat, progress, DOWNLOAD_CONNECTIONS)
+        _run_blocks(url, blocks, ends, stage_dir, flat, progress, DOWNLOAD_CONNECTIONS, folder)
 
     # применяем: переносим готовые файлы на место
     for i in need:
-        rel = map_name(i.filename, flat)
+        rel = map_name(i.filename, flat, folder)
         dst = os.path.join(modules_dir, *rel.split("/"))
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         try:
@@ -626,7 +634,7 @@ def _delta_from_source(url, modules_dir, stage_dir, manifest_old, progress, stat
             except OSError:
                 pass
     for i in infos:
-        rel = map_name(i.filename, flat)
+        rel = map_name(i.filename, flat, folder)
         try:
             st = os.stat(os.path.join(modules_dir, *rel.split("/")))
             new_manifest[rel] = [i.CRC, st.st_size, st.st_mtime_ns]
@@ -636,14 +644,14 @@ def _delta_from_source(url, modules_dir, stage_dir, manifest_old, progress, stat
     return {"changed": len(need), "bytes": need_bytes, "removed": removed, "names": names, "manifest": new_manifest}
 
 
-def delta_update(srcs, modules_dir, stage_dir, manifest_old, progress, status):
+def delta_update(srcs, modules_dir, stage_dir, manifest_old, progress, status, folder=None):
     """Пробует обновить мод по частям с каждого источника по очереди. Возвращает (результат, номер источника)."""
     last = None
     for idx, (name, url) in enumerate(srcs):
         try:
             shutil.rmtree(stage_dir, ignore_errors=True)
             os.makedirs(stage_dir)
-            return _delta_from_source(normalize_url(url), modules_dir, stage_dir, manifest_old, progress, status, name), idx
+            return _delta_from_source(normalize_url(url), modules_dir, stage_dir, manifest_old, progress, status, name, folder), idx
         except NoSpace:
             raise
         except Exception as e:
@@ -651,14 +659,14 @@ def delta_update(srcs, modules_dir, stage_dir, manifest_old, progress, status):
     raise NoDelta(str(last) if last else "нет источников")
 
 
-def record_manifest_from_zip(zip_path, modules_dir):
+def record_manifest_from_zip(zip_path, modules_dir, folder=None):
     """После полной установки запоминает контрольные суммы файлов — для быстрого сравнения при обновлениях."""
     manifest = {}
     with zipfile.ZipFile(zip_path) as z:
         infos = [i for i in z.infolist() if not i.filename.endswith("/") and not i.filename.startswith(("__MACOSX", "."))]
         flat = any(i.filename == "SubModule.xml" for i in infos)
         for i in infos:
-            rel = map_name(i.filename, flat)
+            rel = map_name(i.filename, flat, folder)
             try:
                 st = os.stat(os.path.join(modules_dir, *rel.split("/")))
                 manifest[rel] = [i.CRC, st.st_size, st.st_mtime_ns]
@@ -689,11 +697,11 @@ def safe_extract(zip_path, target, progress=None):
                 progress(done / total)
 
 
-def install_mod(extracted, modules_dir):
+def install_mod(extracted, modules_dir, folder=None):
     """Переносит папки модулей из распакованного архива в Modules. Возвращает их имена."""
     os.makedirs(modules_dir, exist_ok=True)
     if os.path.isfile(os.path.join(extracted, "SubModule.xml")):
-        items = [(extracted, MOD_FOLDER_NAME)]
+        items = [(extracted, folder or MOD_FOLDER_NAME)]
     else:
         items = [(os.path.join(extracted, d), d) for d in sorted(os.listdir(extracted))
                  if os.path.isdir(os.path.join(extracted, d)) and not d.startswith(("__MACOSX", "."))]
@@ -756,6 +764,114 @@ def make_shortcuts(target, workdir, desktop=True, startmenu=True):
           f"$s.TargetPath='{q(target)}';$s.WorkingDirectory='{q(workdir)}';"
           f"$s.IconLocation='{q(target)},0';$s.Save()}}")
     subprocess.run(["powershell", "-NoProfile", "-Command", ps], creationflags=0x08000000, check=False)
+
+
+# ------------------------------------------------------------------ самообновление лаунчера
+UPDATE_REPO = "zerovan002-droid/vrg-launcher"       # репозиторий, где лежат релизы лаунчера
+UPDATE_ASSET = "VRG_Launcher.exe"
+# Запасной источник для обновлений лаунчера (для тех, у кого не открывается GitHub): два файла на Google Диске.
+UPDATE_DRIVE_EXE = "ВСТАВЬ_ССЫЛКУ_НА_VRG_Launcher.exe_НА_ДИСКЕ"      # сам exe
+UPDATE_DRIVE_INFO = "ВСТАВЬ_ССЫЛКУ_НА_launcher.json_НА_ДИСКЕ"        # маленький файл {"version": "v1.9", "sha256": "..."}
+
+
+def read_app_version():
+    """Версия вшивается в exe при сборке из тега релиза (v1.8). В разработке — 'dev'."""
+    try:
+        with open(res("version.txt"), encoding="utf-8") as f:
+            return f.read().strip() or "dev"
+    except Exception:
+        return "dev"
+
+
+APP_VERSION = read_app_version()
+
+
+def is_release_version(tag):
+    return bool(re.match(r"^v?\d+(\.\d+)*$", (tag or "").strip()))
+
+
+def version_tuple(tag):
+    return tuple(int(n) for n in re.findall(r"\d+", tag or ""))
+
+
+def _github_offer():
+    req = urllib.request.Request(f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest",
+                                 headers={"User-Agent": "VRG-Launcher", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=8) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    for a in data.get("assets", []):
+        if a.get("name") == UPDATE_ASSET:
+            dg = a.get("digest") or ""
+            return {"tag": data.get("tag_name", ""), "name": "GitHub", "url": a["browser_download_url"],
+                    "sha": dg.split(":", 1)[1] if dg.startswith("sha256:") else None}
+    return None
+
+
+def _drive_offer():
+    if "ВСТАВЬ" in UPDATE_DRIVE_EXE or "ВСТАВЬ" in UPDATE_DRIVE_INFO:
+        return None
+    req = urllib.request.Request(normalize_url(UPDATE_DRIVE_INFO), headers={"User-Agent": "VRG-Launcher"})
+    with urllib.request.urlopen(req, timeout=8) as r:
+        data = json.loads(r.read(1_000_000).decode("utf-8-sig"))
+    return {"tag": data.get("version", ""), "name": "Google Диск", "url": normalize_url(UPDATE_DRIVE_EXE),
+            "sha": data.get("sha256")}
+
+
+def check_launcher_update(current=None, force=False, choice="auto"):
+    """Ищет новую версию лаунчера на GitHub и/или на Google Диске.
+    Возвращает {'tag': ..., 'candidates': [(источник, ссылка, sha256 или None), ...]} или None."""
+    current = current or APP_VERSION
+    if not force and (not getattr(sys, "frozen", False) or not is_release_version(current)):
+        return None
+    order = {"github": ["github"], "drive": ["drive"]}.get(choice, ["github", "drive"])
+    offers = []
+    for key in order:
+        try:
+            o = _github_offer() if key == "github" else _drive_offer()
+        except Exception:
+            o = None
+        if o and is_release_version(o["tag"]):
+            offers.append(o)
+    if not offers:
+        return None
+    best = max(version_tuple(o["tag"]) for o in offers)
+    if best <= version_tuple(current):
+        return None
+    cands = [o for o in offers if version_tuple(o["tag"]) == best]
+    return {"tag": cands[0]["tag"], "candidates": [(o["name"], o["url"], o["sha"]) for o in cands]}
+
+
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def apply_launcher_update(exe_path, new_path):
+    """Работающий exe нельзя перезаписать, но можно переименовать: старый уходит в .old, новый встаёт на его место."""
+    old = exe_path + ".old"
+    try:
+        os.remove(old)
+    except OSError:
+        pass
+    os.replace(exe_path, old)
+    try:
+        os.replace(new_path, exe_path)
+    except Exception:
+        os.replace(old, exe_path)
+        raise
+
+
+def spawn_self(path):
+    """Запускает exe как новый независимый процесс (для PyInstaller нужно сбросить переменные окружения родителя)."""
+    env = dict(os.environ)
+    for k in ("_MEIPASS2", "_PYI_APPLICATION_HOME_DIR", "_PYI_ARCHIVE_FILE", "_PYI_PARENT_PROCESS_LEVEL"):
+        env.pop(k, None)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    flags = 0x00000008 | 0x00000200            # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    subprocess.Popen([path], cwd=os.path.dirname(path), env=env, creationflags=flags)
 
 
 def pick_font(root):
@@ -824,7 +940,8 @@ class RectButton:
         else:
             st = "normal"
         self.cv.itemconfig(self.img_id, image=self.sets[self.key][st])
-        self.cv.itemconfig(self.tx_id, fill={"disabled": TXT_OFF, "hover": TXT_HOVER}.get(st, TXT_NORMAL))
+        normal = "#8fa3b4" if self.key == "off" else TXT_NORMAL          # неактивные вкладки — приглушённый текст
+        self.cv.itemconfig(self.tx_id, fill={"disabled": TXT_OFF, "hover": TXT_HOVER}.get(st, normal))
 
 
 def wire_buttons(cv, buttons):
@@ -961,7 +1078,7 @@ class InstallerWindow(tk.Tk):
                 b.set_enabled(True)
             return
         try:
-            subprocess.Popen([exe_dst], cwd=target, creationflags=0x00000008)
+            spawn_self(exe_dst)
         except Exception as e:
             messagebox.showerror("Ошибка", f"Лаунчер установлен в {target}, но запустить его не удалось: {e}")
         self.result = "installed"
@@ -977,7 +1094,7 @@ PROGRESS_COLOR = {"red": "#b3322e", "yellow": "#c79a2a", "silver": "#8fa6c0"}
 class Launcher(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title(MOD_NAME + " — " + APP_TITLE)
+        self.title(MODS[0]["title"] + " — " + APP_TITLE)
         self.resizable(False, False)
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         self.geometry(f"{WIN_W}x{WIN_H}+{(sw - WIN_W) // 2}+{(sh - WIN_H) // 2}")
@@ -996,9 +1113,9 @@ class Launcher(tk.Tk):
             self.game_dir = None
         self.busy = self.checking = False
         self._hist = []
-        self.source_choice = self.cfg.get("source", "auto")
-        if self.source_choice != "auto" and not sources(self.source_choice):
-            self.source_choice = "auto"
+        self.mod = MODS[0]
+        self.sig_cache, self.checking_ids = {}, set()
+        self.source_choice = self.load_source_choice()
         self.remote_sig = None
         self.state = "missing"
 
@@ -1011,8 +1128,9 @@ class Launcher(tk.Tk):
         cv.create_image(775, 420, image=self._shield)
 
         fam = pick_font(self)
-        cv.create_text(452, 227, text=MOD_NAME, fill="#050d0f", font=(fam, 38, "bold"))
-        cv.create_text(450, 225, text=MOD_NAME, fill="#cfd9e4", font=(fam, 38, "bold"))
+        self._fam = fam
+        self.title_sh = cv.create_text(452, 227, text="", fill="#050d0f", font=(fam, 38, "bold"))
+        self.title_tx = cv.create_text(450, 225, text="", fill="#cfd9e4", font=(fam, 38, "bold"))
         self.ver_sh = cv.create_text(451, 266, text="", fill="#050d0f", font=(fam, 15))
         self.ver_tx = cv.create_text(450, 265, text="", fill="#9aabbd", font=(fam, 15))
 
@@ -1028,11 +1146,28 @@ class Launcher(tk.Tk):
                                   for st in ("normal", "hover", "pressed", "disabled")}}
         self.source_btn = RectButton(cv, 133, 420, self._small_sets, "s", self.source_label(), (fam, 11, "bold"),
                                      self.on_source)
-        self.buttons = [self.main_btn, self.folder_btn, self.source_btn]
+        # вкладки переключения модов (справа сверху)
+        self.tab_btns = {}
+        x_right = WIN_W - 20
+        for m in reversed(MODS):
+            w = m.get("tab_w", 132)
+            sets = {k: {st: tk.PhotoImage(file=res(f"tab_{w}_{k}_{st}.png"))
+                        for st in ("normal", "hover", "pressed", "disabled")} for k in ("on", "off")}
+            self.tab_btns[m["id"]] = RectButton(cv, x_right - w // 2, 36, sets, "on" if m is self.mod else "off",
+                                                m["tab"], (fam, 11, "bold"), lambda m=m: self.switch_mod(m))
+            x_right -= w + 6
+        if len(MODS) < 2:
+            for b in self.tab_btns.values():
+                cv.itemconfig(b.img_id, state="hidden"); cv.itemconfig(b.sh_id, state="hidden"); cv.itemconfig(b.tx_id, state="hidden")
+        self.buttons = [self.main_btn, self.folder_btn, self.source_btn] + (list(self.tab_btns.values()) if len(MODS) > 1 else [])
         wire_buttons(cv, self.buttons)
+        self.apply_mod_title()
 
+        if APP_VERSION != "dev":
+            cv.create_text(450, 551, text=f"Лаунчер {APP_VERSION}", fill="#5d7183", font=(fam, 9))
         self.refresh_state()
         self.start_check()
+        self.after(300, self.after_start)
 
     # ---------- вращающееся кольцо рун ----------
     def make_ring(self):
@@ -1063,20 +1198,145 @@ class Launcher(tk.Tk):
         spent = int((time.monotonic() - t0) * 1000)
         self.after(max(10, 50 - spent), self.spin)
 
+    # ---------- самообновление лаунчера ----------
+    def after_start(self):
+        prev = self.cfg.get("launcher_version")
+        if APP_VERSION != "dev":
+            self.cfg["launcher_version"] = APP_VERSION
+            save_config(self.cfg)
+            if prev and prev != APP_VERSION:
+                messagebox.showinfo("Лаунчер обновлён", f"Лаунчер обновлён до версии {APP_VERSION}.")
+        def work():
+            try:
+                info = check_launcher_update(choice=self.source_choice)
+            except Exception:
+                info = None
+            if info and self.cfg.get("update_failed") != info["tag"]:
+                self.ui(lambda: self.begin_self_update(info))
+        threading.Thread(target=work, daemon=True).start()
+
+    def begin_self_update(self, info):
+        tag = info["tag"]
+        if self.busy:
+            return
+        self.busy = True
+        for b in self.buttons:
+            b.set_enabled(False)
+        messagebox.showinfo("Обновление лаунчера", f"Вышла новая версия лаунчера ({tag}).\n"
+                                                   "Сейчас она скачается, и лаунчер перезапустится сам.")
+        self.verb, self._hist = "Обновление лаунчера", []
+        self.progress_color = PROGRESS_COLOR["silver"]
+        self.main_btn.set_progress(0, self.progress_color)
+        self.main_btn.set_text("Обновление лаунчера…")
+        threading.Thread(target=self._self_update_worker, args=(tag, info["candidates"]), daemon=True).start()
+
+    def _self_update_worker(self, tag, candidates):
+        exe = os.path.abspath(sys.executable)
+        new = exe + ".new"
+        err, errors = None, []
+        try:
+            ok = False
+            for name, url, sha in candidates:               # источники по очереди: если один не сработал — следующий
+                try:
+                    self.cur_source, self._hist = name, []
+                    download_file(url, new, self.on_progress)
+                    with open(new, "rb") as f:
+                        magic = f.read(2)
+                    if os.path.getsize(new) < 3_000_000 or magic != b"MZ":
+                        raise RuntimeError("Скачанный файл повреждён.")
+                    if sha and sha256_of(new).lower() != sha.lower():
+                        raise RuntimeError("Контрольная сумма не совпала.")
+                    ok = True
+                    break
+                except Exception as e:
+                    errors.append(f"{name}: {str(e).splitlines()[0]}")
+                    try:
+                        os.remove(new)
+                    except OSError:
+                        pass
+            if not ok:
+                raise RuntimeError("\n".join(errors))
+            apply_launcher_update(exe, new)
+        except Exception as e:
+            err = str(e)
+            try:
+                os.remove(new)
+            except OSError:
+                pass
+
+        def done():
+            if err is None:
+                spawn_self(exe)
+                self.destroy()
+                sys.exit(0)
+            self.busy = False
+            self.cfg["update_failed"] = tag            # не мучаем одним и тем же сообщением при каждом запуске
+            save_config(self.cfg)
+            self.refresh_state()
+            messagebox.showwarning("Обновление лаунчера",
+                                   f"Не удалось обновить лаунчер автоматически:\n{err}\n\n"
+                                   f"Скачай новую версию вручную: https://github.com/{UPDATE_REPO}/releases/latest")
+        self.ui(done)
+
+    # ---------- вкладки модов ----------
+    def mkey(self):
+        """Ключ записей о моде в настройках: у основного мода — как раньше (совместимость), у остальных с id."""
+        return self.game_dir if self.mod is MODS[0] else f"{self.game_dir}::{self.mod['id']}"
+
+    def apply_mod_title(self):
+        t = self.mod["title"]
+        size = 38 if len(t) <= 9 else 28
+        try:                                    # подбираем размер, чтобы название поместилось внутри кольца рун
+            size = 38
+            f = tkfont.Font(root=self, family=self._fam, size=size, weight="bold")
+            while size > 14 and f.measure(t) > 330:
+                size -= 2
+                f.configure(size=size)
+        except Exception:
+            pass
+        for i in (self.title_sh, self.title_tx):
+            self.cv.itemconfig(i, text=t, font=(self._fam, size, "bold"))
+        self.title(f"{t} — {APP_TITLE}")
+
+    def switch_mod(self, m):
+        if self.busy or m is self.mod:
+            return
+        self.mod = m
+        for mid, b in self.tab_btns.items():
+            b.set_key("on" if mid == m["id"] else "off")
+        self.source_choice = self.load_source_choice()
+        self.remote_sig = self.sig_cache.get(m["id"])
+        self.apply_mod_title()
+        self.source_btn.set_text(self.source_label())
+        self.refresh_state()
+        if m["id"] not in self.sig_cache and m["id"] not in self.checking_ids:
+            self.start_check()
+
     # ---------- выбор источника ----------
     SOURCE_TITLES = {"auto": "Авто", "github": "GitHub", "drive": "Диск"}
 
+    def load_source_choice(self):
+        by = self.cfg.get("source_by_mod", {})
+        ch = by.get(self.mod["id"], self.cfg.get("source", "auto") if self.mod is MODS[0] else "auto")
+        return ch if ch == "auto" or sources(ch, self.mod) else "auto"
+
     def source_label(self):
-        return "Источник: " + self.SOURCE_TITLES.get(self.source_choice, "Авто")
+        keys = [k for k, _, _ in valid_sources(self.mod)]
+        eff = keys[0] if len(keys) == 1 else self.source_choice       # единственный источник — его и показываем
+        return "Источник: " + self.SOURCE_TITLES.get(eff, "Авто")
 
     def on_source(self):
-        if self.busy:
+        keys = [k for k, _, _ in valid_sources(self.mod)]
+        if self.busy or len(keys) < 2:
             return
-        order = ["auto"] + [k for k, _, _ in valid_sources()]
+        order = ["auto"] + keys
         self.source_choice = order[(order.index(self.source_choice) + 1) % len(order)] if self.source_choice in order else "auto"
-        self.cfg["source"] = self.source_choice
+        self.cfg.setdefault("source_by_mod", {})[self.mod["id"]] = self.source_choice
+        if self.mod is MODS[0]:
+            self.cfg["source"] = self.source_choice
         save_config(self.cfg)
         self.source_btn.set_text(self.source_label())
+        self.sig_cache.pop(self.mod["id"], None)
         self.remote_sig = None
         self.start_check()
 
@@ -1090,18 +1350,19 @@ class Launcher(tk.Tk):
         if not md:
             return []
 
-        names = self.cfg.get("modules", {}).get(self.game_dir, [])
+        names = self.cfg.get("modules", {}).get(self.mkey(), [])
         if names:                                   # ставили лаунчером: достаточно, что папки на месте
             return list(names) if all(os.path.isdir(os.path.join(md, n)) for n in names) else []
         # ставили вручную: ищем по SubModule.xml
-        return [MOD_FOLDER_NAME] if os.path.isfile(os.path.join(md, MOD_FOLDER_NAME, "SubModule.xml")) else []
+        folder = self.mod["folder"]
+        return [folder] if os.path.isfile(os.path.join(md, folder, "SubModule.xml")) else []
 
     def installed_version(self):
         """None — мода нет; строка — версия из SubModule.xml (или '?')."""
         mods = self.installed_modules()
         if not mods:
             return None
-        main = MOD_FOLDER_NAME if MOD_FOLDER_NAME in mods else mods[0]
+        main = self.mod["folder"] if self.mod["folder"] in mods else mods[0]
         try:
             with open(os.path.join(self.modules_dir(), main, "SubModule.xml"), encoding="utf-8-sig", errors="ignore") as f:
                 m = re.search(r'<Version\s+value="([^"]+)"', f.read())
@@ -1117,14 +1378,17 @@ class Launcher(tk.Tk):
         if self.busy:
             return
         ver = self.installed_version()
-        saved = self.cfg.get("installed", {}).get(self.game_dir or "")
+        saved = self.cfg.get("installed", {}).get(self.mkey() if self.game_dir else "")
+        self.checking = self.mod["id"] in self.checking_ids
         self.state = decide_state(bool(self.game_dir), ver is not None, saved, self.remote_sig, self.checking)
         theme, label = THEME[self.state]
         self.main_btn.set_key(theme, label)
         self.main_btn.set_progress(None)
         self.main_btn.set_enabled(self.state != "checking")
         self.folder_btn.set_enabled(True)
-        self.source_btn.set_enabled(True)
+        self.source_btn.set_enabled(len(valid_sources(self.mod)) > 1)
+        for b in self.tab_btns.values():
+            b.set_enabled(True)
 
         vt = f"Версия {ver}" if ver not in (None, "?") else "Мод установлен"
         if not self.game_dir:
@@ -1147,18 +1411,21 @@ class Launcher(tk.Tk):
             self.cv.itemconfig(self.path_id, text="Папка игры не выбрана")
 
     def start_check(self):
-        self.checking = True
+        mod, choice = self.mod, self.source_choice
+        self.checking_ids.add(mod["id"])
         self.refresh_state()
 
         def work():
             try:
-                sig = remote_signature(normalize_url(sources(self.source_choice)[0][1]))
+                sig = remote_signature(normalize_url(sources(choice, mod)[0][1]))
             except Exception:
                 sig = None
 
             def done():
-                self.checking = False
-                self.remote_sig = sig
+                self.checking_ids.discard(mod["id"])
+                self.sig_cache[mod["id"]] = sig
+                if self.mod is mod:
+                    self.remote_sig = sig
                 self.refresh_state()
             self.ui(done)
         threading.Thread(target=work, daemon=True).start()
@@ -1214,6 +1481,8 @@ class Launcher(tk.Tk):
         self.main_btn.set_enabled(False)
         self.folder_btn.set_enabled(False)
         self.source_btn.set_enabled(False)
+        for b in self.tab_btns.values():
+            b.set_enabled(False)
         self.main_btn.set_progress(0, self.progress_color)
         self.main_btn.set_text("Подключение…")
         self.set_version_text("Подключение к серверу…")
@@ -1259,13 +1528,14 @@ class Launcher(tk.Tk):
         self.ui(upd)
 
     def worker(self):
+        mod, key = self.mod, self.mkey()
         tmp = os.path.join(self.game_dir, "Modules", ".vrg_tmp")      # на том же диске, что и игра
         modules_dir = os.path.join(self.game_dir, "Modules")
         error, sig, names, used_name, summary = None, None, [], "", ""
         try:
             shutil.rmtree(tmp, ignore_errors=True)
             os.makedirs(tmp)
-            srcs = sources(self.source_choice)
+            srcs = sources(self.source_choice, mod)
             if not srcs:
                 raise RuntimeError("Выбранный источник не настроен. Выбери другой кнопкой «Источник».")
             try:
@@ -1278,14 +1548,14 @@ class Launcher(tk.Tk):
                 self.verb = "Обновление"
                 try:                                   # сначала пробуем обновить только изменившиеся файлы
                     result, used = delta_update(srcs, modules_dir, os.path.join(tmp, "delta"),
-                                                load_manifest(self.game_dir), self.on_progress, self.on_status)
+                                                load_manifest(key), self.on_progress, self.on_status, mod["folder"])
                 except NoSpace:
                     raise
                 except Exception:
                     result = None
             if result:
                 used_name, names = srcs[used][0], result["names"]
-                save_manifest(self.game_dir, result["manifest"])
+                save_manifest(key, result["manifest"])
                 if result["changed"] or result["removed"]:
                     summary = f"Обновлено файлов: {result['changed']} ({result['bytes'] / 1048576:.1f} МБ)"
                     if result["removed"]:
@@ -1306,9 +1576,9 @@ class Launcher(tk.Tk):
                 os.makedirs(extracted)
                 safe_extract(zip_path, extracted, self.on_extract)
                 self.ui(lambda: (self.main_btn.set_text("Установка…"), self.set_version_text("Установка в Modules…")))
-                names = install_mod(extracted, modules_dir)
+                names = install_mod(extracted, modules_dir, mod["folder"])
                 try:
-                    save_manifest(self.game_dir, record_manifest_from_zip(zip_path, modules_dir))
+                    save_manifest(key, record_manifest_from_zip(zip_path, modules_dir, mod["folder"]))
                 except Exception:
                     pass
         except Exception as e:
@@ -1319,12 +1589,13 @@ class Launcher(tk.Tk):
         def done():
             self.busy = False
             if error is None:
-                self.cfg.setdefault("modules", {})[self.game_dir] = names
+                self.cfg.setdefault("modules", {})[key] = names
                 if sig:
-                    self.cfg.setdefault("installed", {})[self.game_dir] = sig
+                    self.cfg.setdefault("installed", {})[key] = sig
+                    self.sig_cache[mod["id"]] = sig
                     self.remote_sig = sig
                 else:
-                    self.cfg.get("installed", {}).pop(self.game_dir, None)
+                    self.cfg.get("installed", {}).pop(key, None)
                 save_config(self.cfg)
             self.refresh_state()
             if error:
@@ -1336,6 +1607,12 @@ class Launcher(tk.Tk):
 
 
 def main():
+    if getattr(sys, "frozen", False):
+        for suffix in (".old", ".new"):                 # хвосты прошлого обновления
+            try:
+                os.remove(sys.executable + suffix)
+            except OSError:
+                pass
     if getattr(sys, "frozen", False) and not os.path.exists(os.path.join(APP_DIR, FLAG_NAME)):
         InstallerWindow().mainloop()
         return
